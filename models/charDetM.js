@@ -1,7 +1,13 @@
 const { Schema, model } = require("mongoose")
 
 const charSchema = new Schema({
-    gender: { type: String, default: "male" }, // "male"/"female" - client/src/charactersystem/createcharacter.js's createAnimeBody branches the whole body/hair/outfit mesh selection on this
+    // the body: "puppet" | "doll" (Sexy Doll) | "skeleton" | "treebody" - client/src/charactersystem/vessels.js;
+    // createcharacter.js's createAnimeBody branches the whole body/hair/outfit mesh selection on it.
+    // No default: a character saved before vessels has none, and the client reads its gender instead
+    vessel: { type: String },
+    // before vessels: "female" was the Sexy Doll, anything else the Puppet (vessels.js's vesselOf).
+    // Kept so those characters still load as what they were - nothing new writes it
+    gender: { type: String },
     owner: String,
     name: String,
     currentspeechId: { type:Number, default: 1},
@@ -154,6 +160,30 @@ const charSchema = new Schema({
     lastSpoken: {type: String, default: "none"},
     achievements: { type: Array, default: [] },
     duelHistory: { type: Array, default: [] }, // {opponentName: "", result: "win"//"lose"//"draw", date: Date.now() }
+    // DAILY REWARDS (client/src/daily/) - the 28-day check-in calendar. Moved ONLY by
+    // routes/characterR.js's PATCH /characters/daily/:id, never by updateall (which drops
+    // it), and by the SERVER's clock - so a changed PC clock checks in nothing.
+    //   count      check-ins in this calendar (0-28) - the next one claims day count+1
+    //   cycle      calendars finished before this one
+    //   lastDay    the server day number (dailyDayNumber) of the last check-in, -1 = never
+    //   streak     check-ins on consecutive days, ending at lastDay; bestStreak the longest
+    // Missed days are never lost - the calendar only moves on when you check in.
+    daily: {
+        count: { type: Number, default: 0 },
+        cycle: { type: Number, default: 0 },
+        lastDay: { type: Number, default: -1 },
+        streak: { type: Number, default: 0 },
+        bestStreak: { type: Number, default: 0 },
+    },
+    // the day's missions (client/src/daily/daily.js): { day, progress: {kind: n}, talked: [npcId],
+    // claimed: [chest index] } for the server day `day` - a new day starts them over.
+    // Written by the client with its saves, like the rest of its progress
+    dailyMissions: { type: Object, default: {} },
+    // LEGACY - the old play-money VesselPay wallet the client used to write itself.
+    // The real-money wallet lives on the account now (userM.js `wallet`), credited by
+    // the server alone; this one is kept only so old documents still load. Never
+    // written any more - characterR.js strips it from every save
+    wallet: { type: Object, default: {} },
 })
 
 module.exports = CharModel = model("character", charSchema)

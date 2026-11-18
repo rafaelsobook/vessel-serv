@@ -5,28 +5,40 @@ require("dotenv").config()
 
 const Users = require("../models/userM.js")
 const Character = require("../models/charDetM.js")
+// the vessels a character can be (client/src/charactersystem/vessels.js's VESSELS)
+const VESSEL_IDS = ["puppet", "doll", "skeleton", "treebody"]
 
-function auth(req,res, next){
-    try {
-        const token = req.headers.authori.split(" ")[1]
+const { userAuth: auth, adminAuth } = require("../lib/guard.js")
+const { forfeit } = require("../lib/wallet.js")
 
-        const decodedData = jwt.verify(token, process.env.JWT_SEC)
+// SECURITY (2026-11-18): every route that names a character checks it's the
+// token's own (ownCharacter) - before, any logged-in player could rewrite, read
+// or delete anyone's. And a save never writes what only the server may change
+// (SERVER_FIELDS): the VesselPay wallet is real money now, credited by tcp alone.
+const SERVER_FIELDS = ["_id", "owner", "wallet", "daily", "__v", "createdAt", "updatedAt"]
 
-        req.userId = decodedData.id
-        next()
-    } catch (error) {
-        return res.json('tokenfailed')
-    }
+// the character this request may touch (by its _id, or by its owner's id), or null
+// once the answer has gone out
+async function ownCharacter(req, res, { byOwner = false } = {}){
+    const id = String(req.params.id ?? "")
+    const character = byOwner ? await Character.findOne({ owner: id }) : await Character.findById(id)
+    if(!character){ res.json("notfound"); return null }
+    if(String(character.owner) !== String(req.userId)){ res.json("notyours"); return null }
+    return character
 }
-router.get("/", auth, async (req, res) => {
+
+// every character at once - the master control's, never a player's
+router.get("/", adminAuth, async (req, res) => {
     try {
         res.json(await Character.find())
     } catch (error) {
-        res.send(error).status(400)
+        res.status(500).json({ error: error.message })
     }
 })
 router.get("/:id", auth, async (req, res) => {
     try {
+        // my own character only (by my owner id)
+        if(String(req.params.id) !== String(req.userId)) return res.json("notyours")
         const charDet = await Character.findOne({owner: req.params.id})
 
         if(!charDet) return res.json("notfound")
@@ -39,7 +51,10 @@ router.get("/:id", auth, async (req, res) => {
 router.post("/save", auth, async (req, res) => {
 
     try {
-        const { owner, name, gender, cloth, pants, hair,hairColor, boots, clothColor, pantsColor, skinColor } = req.body
+        const { owner, name, vessel, gender, cloth, pants, hair,hairColor, boots, clothColor, pantsColor, skinColor } = req.body
+        // a character for my own account only
+        if(String(owner) !== String(req.userId)) return res.json("notyours")
+        if(typeof name !== "string" || !name.trim() || name.length > 40) return res.json("badname")
 
         const exists = await Character.findOne({ name })
         if (exists) return res.json("exist")
@@ -49,9 +64,9 @@ router.post("/save", auth, async (req, res) => {
         const newCharacter = new Character({
             owner,
             name,
-            // falls back to "male" if the client somehow didn't send one -
-            // matches charDetM.js's own schema default
-            gender: gender || "male",
+            // the body (client/src/charactersystem/vessels.js) - a client
+            // from before vessels sends a gender instead: "female" was the Doll
+            vessel: VESSEL_IDS.includes(vessel) ? vessel : gender === "female" ? "doll" : "puppet",
             hairColor,
             cloth,
             pants,
@@ -139,6 +154,7 @@ router.patch("/updateloc/:id", auth, async (req,res) => {
 
     try {
         const {mypos, survival} = req.body
+        if(!await ownCharacter(req, res)) return
         const characterUpdated = await Character.findByIdAndUpdate(req.params.id, {x: mypos.x, z: mypos.z, survival}, {new: true})
 
         res.json(characterUpdated)
@@ -149,8 +165,8 @@ router.patch("/updateloc/:id", auth, async (req,res) => {
 router.patch("/updateplace/:id", auth, async (req,res) => {
 
     try {
-        const ourDetails = await Character.findById(req.params.id)
-        if(!ourDetails) return res.json({message: "not found our details"}).status(400)
+        const ourDetails = await ownCharacter(req, res)
+        if(!ourDetails) return
         const curPlace = req.body.currentPlace
         const hadVisited = ourDetails.places.some(placeName => placeName == curPlace)
         let myPlaces
@@ -169,8 +185,8 @@ router.patch("/updateplace/:id", auth, async (req,res) => {
 router.patch("/additem/:id", auth, async (req,res) => {
 
     try {
-        const character = await Character.findOne({owner: req.params.id})
-        if(!character) return res.json("notfound")
+        const character = await ownCharacter(req, res, { byOwner: true })
+        if(!character) return
         const cannotDuplicates = ['sword', 'armor', 'shield', 'gear', 'helmet']
         let canDuplicate = true
         cannotDuplicates.forEach(itemName => {
@@ -198,8 +214,8 @@ router.patch("/additem/:id", auth, async (req,res) => {
 router.patch("/updateweapon/:id", auth, async (req,res) => {
 
     try {
-        const character = await Character.findById(req.params.id)
-        if(!character) return res.json("notfound")
+        const character = await ownCharacter(req, res)
+        if(!character) return
 
         const theCharac = await Character.findByIdAndUpdate(character._id, {weapon: req.body}, {new: true})
 
@@ -210,7 +226,7 @@ router.patch("/updateweapon/:id", auth, async (req,res) => {
 })
 router.patch("/deductitem/:id", auth, async (req,res) => {
     try {
-        let character = await Character.findById(req.params.id)
+        let character = await ownCharacter(req, res)
         if(!character) return
         const theItem = character.items.find(item => item.meshId === req.body.meshId)
         if(!theItem) return
@@ -238,14 +254,20 @@ router.patch("/deductitem/:id", auth, async (req,res) => {
 })
 router.patch("/updateall/:id", auth, async (req,res) => {
     try {
-        const character = await Character.findById(req.params.id)
-        if(!character) return res.json("notfound").status(400)
+        const character = await ownCharacter(req, res)
+        if(!character) return
         
         // the farthest-travelled record only ever goes up - a tab or device that was
         // open before another raised it must not write the older, smaller number back.
         // The NPCs talked to only ever grow too: they're added to what's saved, never
         // written over it, so a tab that hasn't heard of the latest one can't lose it
-        const { maxDistanceTraveled, talkedTo, ...fields } = req.body
+        // `daily` (the check-in calendar) is the server's own - only PATCH /daily/:id below
+        // moves it, by its own clock. A save never writes it back: a tab holding an older
+        // copy would otherwise undo a check-in and let the day be claimed again
+        const { maxDistanceTraveled, talkedTo, daily, ...fields } = req.body ?? {}
+        // what only the server writes - the wallet above all (SERVER_FIELDS)
+        SERVER_FIELDS.forEach(key => delete fields[key])
+        Object.keys(fields).forEach(key => { if(key.startsWith("$") || key.startsWith("wallet.")) delete fields[key] })
         const update = { ...fields }
         if(Number.isFinite(maxDistanceTraveled) && maxDistanceTraveled >= 0) update.$max = { maxDistanceTraveled }
         if(Array.isArray(talkedTo)) update.$addToSet = { talkedTo: { $each: talkedTo.filter(id => typeof id === "string") } }
@@ -256,10 +278,69 @@ router.patch("/updateall/:id", auth, async (req,res) => {
         res.json(error).status(400)
     }
 })
+// ── DAILY CHECK-IN (client/src/daily/) ─────────────────────────────────────────
+// The day is THIS server's: it turns over at DAILY_RESET_UTC_HOUR (20:00 UTC = 4:00 AM
+// in UTC+8), so changing a PC's clock checks in nothing. Missed days aren't lost - the
+// 28-day calendar only moves on when you check in (MIR4's "accumulated" check-in); the
+// streak counts days in a row on top of that. The rewards themselves are the client's
+// table (client/src/daily/dailyRewards.js) - this only says which day was claimed.
+//   body { action: "status" }   where things stand, nothing changes
+//   body { action: "checkin" }  claim today's - once a server day
+const DAILY_RESET_UTC_HOUR = 20
+const DAY_MS = 24 * 60 * 60 * 1000
+const CHECKIN_DAYS = 28
+const dailyDayNumber = now => Math.floor((now - DAILY_RESET_UTC_HOUR * 3600000) / DAY_MS)
+const dailyResetAt = day => day * DAY_MS + DAILY_RESET_UTC_HOUR * 3600000
+function dailyOf(character){
+    const d = character.daily ?? {}
+    return { count: d.count ?? 0, cycle: d.cycle ?? 0, lastDay: d.lastDay ?? -1, streak: d.streak ?? 0, bestStreak: d.bestStreak ?? 0 }
+}
+function dailyInfo(daily, now, extra = {}){
+    const today = dailyDayNumber(now)
+    return {
+        today, serverNow: now, nextResetAt: dailyResetAt(today + 1), days: CHECKIN_DAYS,
+        daily,
+        checkedInToday: daily.lastDay === today,
+        // the streak as it stands: one missed day and it's over (0 until the next check-in)
+        streak: daily.lastDay >= today - 1 ? daily.streak : 0,
+        ...extra,
+    }
+}
+router.patch("/daily/:id", auth, async (req, res) => {
+    try {
+        const character = await ownCharacter(req, res)
+        if(!character) return
+        const now = Date.now()
+        const today = dailyDayNumber(now)
+        const daily = dailyOf(character)
+        if(req.body?.action !== "checkin") return res.json(dailyInfo(daily, now, { ok: true }))
+        if(daily.lastDay === today) return res.json(dailyInfo(daily, now, { ok: false, reason: "claimed" }))
+
+        // a finished calendar starts over at day 1
+        const restart = daily.count >= CHECKIN_DAYS
+        const count = (restart ? 0 : daily.count) + 1
+        const streak = daily.lastDay === today - 1 ? daily.streak + 1 : 1
+        const next = {
+            count, cycle: daily.cycle + (restart ? 1 : 0), lastDay: today,
+            streak, bestStreak: Math.max(daily.bestStreak, streak),
+        }
+        // only if today hasn't been claimed meanwhile (two tabs, a double tap): the
+        // condition and the write are one operation, so exactly one of them wins
+        const saved = await Character.findOneAndUpdate(
+            { _id: character._id, "daily.lastDay": { $ne: today } },
+            { $set: { daily: next } },
+            { new: true },
+        )
+        if(!saved) return res.json(dailyInfo(dailyOf(await Character.findById(character._id)), now, { ok: false, reason: "claimed" }))
+        res.json(dailyInfo(next, now, { ok: true, claimedDay: count, cycle: next.cycle }))
+    } catch (error) {
+        res.json({ error: String(error?.message ?? error) })
+    }
+})
 router.patch("/myquest/add/:id", auth, async (req, res) => {
     try {
-        const character = await Character.findById(req.params.id)
-        if(!character) return res.json("notfound").status(400)
+        const character = await ownCharacter(req, res)
+        if(!character) return
         character.quests.push(req.body)
         const newQuests = character.quests
         const theCharac = await Character.findByIdAndUpdate(req.params.id, { quests: newQuests}, {new: true})
@@ -282,8 +363,8 @@ router.patch("/myquest/add/:id", auth, async (req, res) => {
 router.patch("/claim-title/:id", auth, async (req, res) => {
     try {
         const { titleId, dn } = req.body
-        const character = await Character.findById(req.params.id)
-        if(!character) return res.json("notfound").status(400)
+        const character = await ownCharacter(req, res)
+        if(!character) return
 
         const alreadyHeld = await Character.findOne({ "titles.titleId": titleId })
         if(alreadyHeld) return res.json({ claimed: false, reason: "taken" })
@@ -297,12 +378,17 @@ router.patch("/claim-title/:id", auth, async (req, res) => {
     }
 })
 // update haveBot to false after bot destroyed !
-router.delete("/delete/:id", async (req,res) => {
+// my own character only (it had no check at all - anyone could delete anyone's), and
+// it answers with nothing but the outcome (it used to send back EVERY character)
+router.delete("/delete/:id", auth, async (req,res) => {
     try{
-        const theChar = await Character.findById(req.params.id)
-        if(!theChar) return res.json({message: "not found char"})
+        const theChar = await ownCharacter(req, res)
+        if(!theChar) return
         await Character.findByIdAndDelete(req.params.id)
-        res.json(await Character.find())
+        // permadeath: the VesselPay balance goes with the character (tcp wipes it too, on "will-die")
+        let forfeited = 0
+        try { forfeited = (await forfeit(String(theChar.owner), "died")).forfeited ?? 0 } catch(err){ console.warn("[characters] wallet forfeit failed", err?.message) }
+        res.json({ deleted: true, _id: req.params.id, forfeited })
     }catch(err){
         // used to fall through to a second res.json() call after this catch
         // (a response had already been sent) - that throws its own

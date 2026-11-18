@@ -1,5 +1,4 @@
 const router = require("express").Router()
-const crypto = require("crypto")
 
 const Character = require("../models/charDetM.js")
 const AdminWorld = require("../models/adminWorldM.js")
@@ -10,37 +9,9 @@ const AdminWorld = require("../models/adminWorldM.js")
 // x-admin-key - the same "rafadmin" the quest routes check - unless ADMIN_KEY is
 // set in the environment. Unlike the older routes, a failure here comes back
 // with a real status code (tcp is the only caller).
-const ADMIN_KEY = process.env.ADMIN_KEY || "rafadmin"
-const digest = text => crypto.createHash("sha256").update(String(text)).digest()
-const KEY_DIGEST = digest(ADMIN_KEY)
-
-// a few wrong guesses from one address lock it out for a while
-const MAX_FAILURES = 5
-const LOCK_MS = 10 * 60 * 1000
-const failures = new Map()
-
-function clientIp(req){
-    const forwarded = req.headers["x-forwarded-for"]
-    return (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(",")[0]?.trim() || req.socket.remoteAddress || "unknown"
-}
-
-function adminAuth(req, res, next){
-    const ip = clientIp(req)
-    const entry = failures.get(ip) ?? { count: 0, lockedUntil: 0 }
-    if(entry.lockedUntil > Date.now()) return res.status(429).json({ error: "too many wrong keys - try again later" })
-
-    const given = req.headers["x-admin-key"]
-    if(typeof given === "string" && given.length <= 200 && crypto.timingSafeEqual(digest(given), KEY_DIGEST)){
-        failures.delete(ip)
-        return next()
-    }
-    // a lockout that ran out starts the count over
-    if(entry.lockedUntil) { entry.count = 0; entry.lockedUntil = 0 }
-    entry.count++
-    if(entry.count >= MAX_FAILURES) entry.lockedUntil = Date.now() + LOCK_MS
-    failures.set(ip, entry)
-    return res.status(401).json({ error: "denied" })
-}
+// the key check, the lockout after a few wrong guesses and the client address
+// live in lib/guard.js now - the user routes need the same check
+const { adminAuth } = require("../lib/guard.js")
 router.use(adminAuth)
 
 // ── the kept placements ──────────────────────────────────────────────────────
@@ -106,6 +77,304 @@ router.post("/characters/:owner/reposition", async (req, res) => {
         ).select(CHARACTER_FIELDS).lean()
         if(!character) return res.status(404).json({ error: "no such character" })
         res.json({ ok: true, character })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// ══ SECURITY + VESSELPAY (2026-11-18) ═════════════════════════════════════════
+// tcp's side of the money and the accounts:
+//   sessions/verify     is a player's login token real? (tcp join-world, once a connection)
+//   economy/:name       what a kill pays - the settings the admin page edits
+//   wallets/credit      kills tcp has paid out, batched
+//   withdrawals         the review queue: paid / rejected (refunded or voided)
+//   users/:owner/...    ban, freeze, anti-cheat flags, one account's whole story
+const Users = require("../models/userM.js")
+const Withdrawal = require("../models/withdrawalM.js")
+const { userIdOf } = require("../lib/guard.js")
+const wallet = require("../lib/wallet.js")
+const discord = require("../lib/discord.js")
+
+const ownerOk = owner => wallet.isOwnerId(String(owner ?? ""))
+const shortText = (value, max) => typeof value === "string" ? value.trim().slice(0, max) : ""
+
+// ── sessions ─────────────────────────────────────────────────────────────────
+// body { owner, token } - whether the token is that account's (tokenState: "valid" |
+// "missing" | "invalid" | "mismatch"), and the account's standing and wallet either way,
+// so a ban reaches even a client too old to send a token
+router.post("/sessions/verify", async (req, res) => {
+    try {
+        const owner = String(req.body?.owner ?? "")
+        if(!ownerOk(owner)) return res.json({ ok: false, tokenState: "invalid", reason: "badowner" })
+        const token = req.body?.token
+        const id = userIdOf(token)
+        const tokenState = !token ? "missing" : !id ? "invalid" : id !== owner ? "mismatch" : "valid"
+        const user = await Users.findById(owner).lean()
+        if(!user) return res.json({ ok: false, tokenState, reason: "noaccount" })
+        res.json({
+            ok: tokenState === "valid", tokenState, id: owner, username: user.username, isGuest: !!user.isGuest,
+            banned: !!user.security?.banned, bannedReason: user.security?.bannedReason ?? "",
+            frozen: !!user.security?.frozen, frozenReason: user.security?.frozenReason ?? "",
+            // serious anti-cheat flags kept on the account - tcp's payout record check fails on any
+            badFlags: (user.security?.flags ?? []).filter(f => f?.severity === "bad").length,
+            wallet: wallet.walletView(user.wallet),
+        })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// ── economy settings ─────────────────────────────────────────────────────────
+// only the slimes pay (tcp/admin/economy.ts): this much each, this often
+const SLIME_KINDS = ["waterslime", "fireslime", "electricslime"]
+const ECONOMY_DEFAULTS = { enabled: true, payChance: 0.5, slimePay: { waterslime: 5, fireslime: 10, electricslime: 15 }, dailyCapCents: 200, maxHitFlag: 3000 }
+const clampNum = (value, min, max, fallback) => typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback
+function cleanEconomy(data){
+    const d = data && typeof data === "object" ? data : {}
+    const pay = d.slimePay && typeof d.slimePay === "object" ? d.slimePay : {}
+    return {
+        enabled: typeof d.enabled === "boolean" ? d.enabled : ECONOMY_DEFAULTS.enabled,
+        payChance: clampNum(d.payChance, 0, 1, ECONOMY_DEFAULTS.payChance),
+        slimePay: Object.fromEntries(SLIME_KINDS.map(kind => [kind, Math.round(clampNum(pay[kind], 0, 10000, ECONOMY_DEFAULTS.slimePay[kind]))])),
+        dailyCapCents: Math.round(clampNum(d.dailyCapCents, 0, 100000, ECONOMY_DEFAULTS.dailyCapCents)),
+        maxHitFlag: Math.round(clampNum(d.maxHitFlag, 100, 1e7, ECONOMY_DEFAULTS.maxHitFlag)),
+    }
+}
+router.get("/economy/:name", async (req, res) => {
+    try {
+        if(!WORLD_NAME.test(req.params.name)) return res.status(400).json({ error: "bad name" })
+        const doc = await AdminWorld.findOne({ name: `economy-${req.params.name}` }).lean()
+        res.json({ settings: cleanEconomy(doc?.data), minWithdrawCents: wallet.MIN_WITHDRAW_CENTS, currency: wallet.CURRENCY })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+router.put("/economy/:name", async (req, res) => {
+    try {
+        if(!WORLD_NAME.test(req.params.name)) return res.status(400).json({ error: "bad name" })
+        const settings = cleanEconomy(req.body?.settings)
+        await AdminWorld.findOneAndUpdate({ name: `economy-${req.params.name}` }, { name: `economy-${req.params.name}`, data: settings }, { upsert: true, new: true, setDefaultsOnInsert: true })
+        res.json({ settings })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// ── a death ──────────────────────────────────────────────────────────────────
+// tcp heard a player die ("will-die"): their balance goes with them (lib/wallet.js forfeit)
+router.post("/wallets/:owner/forfeit", async (req, res) => {
+    try {
+        const owner = String(req.params.owner)
+        if (!wallet.isOwnerId(owner)) return res.status(400).json({ error: "not an account" })
+        res.json(await wallet.forfeit(owner, String(req.body?.reason ?? "died")))
+    } catch (err) {
+        res.status(500).json({ error: err?.message ?? "forfeit failed" })
+    }
+})
+
+// ── crediting kills ──────────────────────────────────────────────────────────
+// body { capCents, credits: [{ owner, cents, kills, lucky, best, recent }] }
+router.post("/wallets/credit", async (req, res) => {
+    try {
+        const credits = Array.isArray(req.body?.credits) ? req.body.credits.slice(0, 500) : []
+        const cap = Math.round(clampNum(req.body?.capCents, 0, 100000, 0))
+        const results = []
+        // one at a time - each is a read then a write on that account
+        for(const entry of credits) results.push(await wallet.credit(entry, cap))
+        res.json({ results })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+router.get("/wallets/:owner", async (req, res) => {
+    try {
+        if(!ownerOk(req.params.owner)) return res.status(400).json({ error: "bad owner" })
+        const user = await Users.findById(req.params.owner, { wallet: 1, security: 1 }).lean()
+        if(!user) return res.status(404).json({ error: "no such account" })
+        res.json({ wallet: wallet.walletView(user.wallet), frozen: !!user.security?.frozen, banned: !!user.security?.banned })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// ── the withdrawal queue ─────────────────────────────────────────────────────
+router.get("/withdrawals", async (req, res) => {
+    try {
+        const status = String(req.query.status ?? "pending")
+        const filter = ["pending", "paid", "rejected"].includes(status) ? { status } : {}
+        const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100))
+        const list = await Withdrawal.find(filter).sort({ status: 1, createdAt: status === "pending" ? 1 : -1 }).limit(limit).lean()
+        // for each: the account as it is now, and anyone else paid to the same PayPal
+        const owners = [...new Set(list.map(w => w.owner))].filter(ownerOk)
+        const users = await Users.find({ _id: { $in: owners } }, { username: 1, isGuest: 1, createdAt: 1, wallet: 1, security: 1, discord: 1 }).lean()
+        const byId = new Map(users.map(u => [String(u._id), u]))
+        const rows = []
+        for(const w of list){
+            const user = byId.get(w.owner)
+            const sharing = await Withdrawal.distinct("owner", { paypal: w.paypal, owner: { $ne: w.owner } })
+            rows.push({
+                ...w,
+                account: user ? {
+                    username: user.username, isGuest: !!user.isGuest, createdAt: user.createdAt,
+                    wallet: wallet.walletView(user.wallet),
+                    banned: !!user.security?.banned, frozen: !!user.security?.frozen,
+                    flags: (user.security?.flags ?? []).slice(-30),
+                    discord: discord.discordStatus(user.discord),
+                } : null,
+                samePaypalOwners: sharing.slice(0, 10),
+            })
+        }
+        res.json({ withdrawals: rows })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// body { txnId, note, by } - PayPal's transaction id, so the payment can be traced
+router.post("/withdrawals/:id/paid", async (req, res) => {
+    try {
+        const txnId = shortText(req.body?.txnId, 80)
+        if(!txnId) return res.status(400).json({ error: "the PayPal transaction id is required" })
+        const done = await Withdrawal.findOneAndUpdate(
+            { _id: req.params.id, status: "pending" },
+            { $set: { status: "paid", txnId, note: shortText(req.body?.note, 500), decidedAt: new Date(), decidedBy: shortText(req.body?.by, 80) } },
+            { new: true },
+        )
+        if(!done) return res.status(409).json({ error: "not a pending request (already decided?)" })
+        await wallet.settlePaid(done.owner, done.amountCents)
+        res.json({ ok: true, withdrawal: done })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// body { reason, refund, note, by } - refund true puts the money back, false voids it (cheated)
+router.post("/withdrawals/:id/reject", async (req, res) => {
+    try {
+        const reason = shortText(req.body?.reason, 300)
+        if(!reason) return res.status(400).json({ error: "say why - the player sees it" })
+        const refund = req.body?.refund !== false
+        const done = await Withdrawal.findOneAndUpdate(
+            { _id: req.params.id, status: "pending" },
+            { $set: { status: "rejected", refunded: refund, reason, note: shortText(req.body?.note, 500), decidedAt: new Date(), decidedBy: shortText(req.body?.by, 80) } },
+            { new: true },
+        )
+        if(!done) return res.status(409).json({ error: "not a pending request (already decided?)" })
+        await wallet.settleRejected(done.owner, done.amountCents, refund)
+        res.json({ ok: true, withdrawal: done })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// the totals at a glance
+router.get("/payout-stats", async (req, res) => {
+    try {
+        const [walletSums] = await Users.aggregate([{ $group: {
+            _id: null,
+            balances: { $sum: { $ifNull: ["$wallet.cents", 0] } },
+            held: { $sum: { $ifNull: ["$wallet.held", 0] } },
+            paid: { $sum: { $ifNull: ["$wallet.paidCents", 0] } },
+            earned: { $sum: { $ifNull: ["$wallet.earnedCents", 0] } },
+            voided: { $sum: { $ifNull: ["$wallet.voidedCents", 0] } },
+            ready: { $sum: { $cond: [{ $gte: [{ $ifNull: ["$wallet.cents", 0] }, wallet.MIN_WITHDRAW_CENTS] }, 1, 0] } },
+        } }])
+        const pending = await Withdrawal.aggregate([{ $match: { status: "pending" } }, { $group: { _id: null, count: { $sum: 1 }, cents: { $sum: "$amountCents" } } }])
+        res.json({
+            currency: wallet.CURRENCY, minWithdrawCents: wallet.MIN_WITHDRAW_CENTS,
+            balances: walletSums?.balances ?? 0, held: walletSums?.held ?? 0, paid: walletSums?.paid ?? 0,
+            earned: walletSums?.earned ?? 0, voided: walletSums?.voided ?? 0, readyAccounts: walletSums?.ready ?? 0,
+            pendingCount: pending[0]?.count ?? 0, pendingCents: pending[0]?.cents ?? 0,
+            discordOAuth: discord.oauthReady(),
+        })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// ── accounts ─────────────────────────────────────────────────────────────────
+router.get("/users/:owner", async (req, res) => {
+    try {
+        if(!ownerOk(req.params.owner)) return res.status(400).json({ error: "bad owner" })
+        const user = await Users.findById(req.params.owner, { password: 0 }).lean()
+        if(!user) return res.status(404).json({ error: "no such account" })
+        const withdrawals = await Withdrawal.find({ owner: req.params.owner }).sort({ createdAt: -1 }).limit(20).lean()
+        res.json({
+            account: { _id: user._id, username: user.username, isGuest: !!user.isGuest, createdAt: user.createdAt, discord: discord.discordStatus(user.discord), security: user.security ?? {} },
+            wallet: wallet.walletView(user.wallet),
+            withdrawals,
+        })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// body { banned, reason } - a banned account can't log in or join the world
+router.post("/users/:owner/ban", async (req, res) => {
+    try {
+        if(!ownerOk(req.params.owner)) return res.status(400).json({ error: "bad owner" })
+        const banned = req.body?.banned !== false
+        const user = await Users.findByIdAndUpdate(req.params.owner, { $set: {
+            "security.banned": banned,
+            "security.bannedReason": banned ? shortText(req.body?.reason, 300) : "",
+            "security.bannedAt": banned ? new Date() : null,
+        } }, { new: true }).lean()
+        if(!user) return res.status(404).json({ error: "no such account" })
+        res.json({ ok: true, username: user.username, banned })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// body { frozen, reason } - a frozen account plays on but earns nothing and can't withdraw
+router.post("/users/:owner/freeze", async (req, res) => {
+    try {
+        if(!ownerOk(req.params.owner)) return res.status(400).json({ error: "bad owner" })
+        const frozen = req.body?.frozen !== false
+        const user = await Users.findByIdAndUpdate(req.params.owner, { $set: {
+            "security.frozen": frozen,
+            "security.frozenReason": frozen ? shortText(req.body?.reason, 300) : "",
+        } }, { new: true }).lean()
+        if(!user) return res.status(404).json({ error: "no such account" })
+        res.json({ ok: true, username: user.username, frozen })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// body { flags: [{ t, kind, severity, detail }] } - what tcp's anti-cheat saw, kept with the account
+router.post("/users/:owner/flags", async (req, res) => {
+    try {
+        if(!ownerOk(req.params.owner)) return res.status(400).json({ error: "bad owner" })
+        const flags = (Array.isArray(req.body?.flags) ? req.body.flags : []).slice(0, 50).map(f => ({
+            t: Number.isFinite(f?.t) ? f.t : Date.now(),
+            kind: shortText(f?.kind, 40),
+            severity: ["info", "warn", "bad"].includes(f?.severity) ? f.severity : "warn",
+            detail: shortText(f?.detail, 200),
+        }))
+        if(!flags.length) return res.json({ ok: true })
+        await Users.updateOne({ _id: req.params.owner }, { $push: { "security.flags": { $each: flags, $slice: -50 } } })
+        res.json({ ok: true })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// an admin looked into the flags and cleared them - payouts' record check passes again
+router.post("/users/:owner/flags/clear", async (req, res) => {
+    try {
+        if(!ownerOk(req.params.owner)) return res.status(400).json({ error: "bad owner" })
+        await Users.updateOne({ _id: req.params.owner }, { $set: { "security.flags": [] } })
+        res.json({ ok: true })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+router.get("/banned", async (req, res) => {
+    try {
+        const users = await Users.find({ $or: [{ "security.banned": true }, { "security.frozen": true }] }, { username: 1, security: 1 }).limit(200).lean()
+        res.json({ users: users.map(u => ({ owner: String(u._id), username: u.username, banned: !!u.security?.banned, bannedReason: u.security?.bannedReason ?? "", bannedAt: u.security?.bannedAt ?? null, frozen: !!u.security?.frozen, frozenReason: u.security?.frozenReason ?? "" })) })
     } catch (error) {
         res.status(500).json({ error: error.message })
     }

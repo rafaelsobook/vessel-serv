@@ -20,6 +20,8 @@ process.on("uncaughtException", (error) => {
     console.error("[uncaughtException]", error)
 })
 
+// says nothing about what it runs on
+app.disable("x-powered-by")
 app.use(cors())
 app.use(express.json({limit: '3mb'}))
 app.use(express.urlencoded({extended: false}))
@@ -34,5 +36,7 @@ app.use("/gates", require('./routes/gateR'));
 app.use("/worldmessage", require('./routes/worldMessageR'));
 // the tcp server's master control: kept placements + characters that aren't online
 app.use("/admin", require('./routes/adminR'));
+// VesselPay for players: the wallet, withdrawals, Discord linking
+app.use("/payouts", require('./routes/payoutR'));
 
 app.listen(PORT, () => console.log(`Running ... ${PORT}`))

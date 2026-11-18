@@ -5,32 +5,46 @@ const crypto = require("crypto")
 require("dotenv").config()
 
 const Users = require("../models/userM.js")
+const { adminAuth, rateLimit, userIdOf, tokenOf, publicUser } = require("../lib/guard.js")
+
+// SECURITY (2026-11-18): no route here hands out a password hash any more
+// (publicUser), nothing logs a request body (it held the password in plain
+// text), the account list and account edits need the admin key, logins and
+// registrations are rate limited per address, and a banned account can't log in.
 
 function auth(req,res, next){
-    try {
-        const token = req.headers.authori.split(" ")[1]
-
-        const decodedData = jwt.verify(token, process.env.JWT_SEC)
-
-        req.userId = decodedData.id
-        next()
-    } catch (error) {
-        return res.json('did not pass authentication')
-    }
+    const id = userIdOf(tokenOf(req))
+    if(!id) return res.json('did not pass authentication')
+    req.userId = id
+    next()
 }
-router.get("/", async (req, res) => {
+
+// usernames as the register form allows them (client/src/pages/authform.js), checked here too
+const USERNAME = /^[^\s<>"'`\\/]{3,24}$/
+const PASSWORD_MIN = 6
+const PASSWORD_MAX = 200
+const validCredentials = (username, password) =>
+    typeof username === "string" && USERNAME.test(username) &&
+    typeof password === "string" && password.length >= PASSWORD_MIN && password.length <= PASSWORD_MAX
+
+// wrong passwords: 15 tries per address in 15 minutes, forgiven by a right one
+const loginLimit = rateLimit({ windowMs: 15 * 60 * 1000, max: 15 })
+const registerLimit = rateLimit({ windowMs: 60 * 60 * 1000, max: 10 })
+
+// every account - the master control's, never a player's
+router.get("/", adminAuth, async (req, res) => {
     try {
-        const allusers = await Users.find()
-        res.send(allusers)
+        const allusers = await Users.find().lean()
+        res.json(allusers.map(publicUser))
     } catch (error) {
-        res.send(error).status(400)
+        res.status(500).json({ error: error.message })
     }
 })
 
-router.post("/register", async (req, res) => {
-    const { username, password } = req.body
-    console.log(req.body)
+router.post("/register", registerLimit, async (req, res) => {
+    const { username, password } = req.body ?? {}
     try {
+        if(!validCredentials(username, password)) return res.json("badcredentials")
         const Uzer = await Users.findOne({username: username})
         if(Uzer) return res.json("Username Exist").status(400)
 
@@ -42,10 +56,11 @@ router.post("/register", async (req, res) => {
 
         const token = jwt.sign({id: newUser._id}, process.env.JWT_SEC)
 
-        res.json({token, details: newUser})
+        res.json({token, details: publicUser(newUser)})
 
     } catch (error) {
-        res.send(error).status(400)
+        console.error("[users/register]", error?.message ?? error)
+        res.json("registerfailed")
     }
 })
 
@@ -103,7 +118,7 @@ router.post("/claim", auth, async (req, res) => {
     const { password } = req.body
     const username = typeof req.body.username === "string" ? req.body.username.trim() : ""
     try {
-        if(!username || typeof password !== "string" || !password) return res.json("claimfailed")
+        if(!validCredentials(username, password)) return res.json("claimfailed")
 
         const guest = await Users.findById(req.userId)
         if(!guest || !guest.isGuest) return res.json("notguest")
@@ -123,45 +138,57 @@ router.post("/claim", auth, async (req, res) => {
     }
 })
 
-router.post("/login", async (req, res) => {
-    const {username, password} = req.body
-    console.log(req.body)
+router.post("/login", loginLimit, async (req, res) => {
+    const {username, password} = req.body ?? {}
     try {
+        if(typeof username !== "string" || typeof password !== "string" || password.length > PASSWORD_MAX) return res.json("norecord")
         const validPerson = await Users.findOne({username})
         if(!validPerson) return res.json("norecord")
 
         const isPassValid = await bcrypt.compare(password, validPerson.password)
         if(!isPassValid) return res.json("norecord")
+        loginLimit.reset(req)
+
+        // banned by an admin (tcp's master control) - the reason goes with it
+        if(validPerson.security?.banned) return res.json({ banned: true, reason: validPerson.security.bannedReason || "" })
 
         const token = jwt.sign({id: validPerson._id}, process.env.JWT_SEC)
 
-        res.json({token, details: validPerson}).status(200)
+        res.json({token, details: publicUser(validPerson)}).status(200)
     } catch (error) {
         res.status(400).json("norecord")
     }
 })
 
+// a fresh token for MY account - it used to sign one for any id it was given,
+// so any logged-in player could take over any other account
 router.get("/:id", auth, async (req, res) => {
     try {
+        if(String(req.params.id) !== req.userId) return res.json("norecord")
         const validPerson = await Users.findById(req.params.id)
         if(!validPerson) return res.json("norecord")
+        if(validPerson.security?.banned) return res.json({ banned: true, reason: validPerson.security.bannedReason || "" })
 
         const token = jwt.sign({id: validPerson._id}, process.env.JWT_SEC)
 
-        res.json({token, details: validPerson}).status(200)
+        res.json({token, details: publicUser(validPerson)}).status(200)
     } catch (error) {
         res.status(400).json("norecord")
     }
 })
 
-router.patch("/:id", async (req,res) => {
-
+// edits an account wholesale - the master control's only (it had no check at all:
+// anyone could rewrite anyone's password or make themselves an admin)
+router.patch("/:id", adminAuth, async (req,res) => {
     try {
-        const updatedUzer = await Users.findByIdAndUpdate(req.params.id, req.body, {new: true})
-
-        res.send(updatedUzer)
+        const { username, isAdmin } = req.body ?? {}
+        const update = {}
+        if(typeof username === "string" && USERNAME.test(username)) update.username = username
+        if(typeof isAdmin === "boolean") update.isAdmin = isAdmin
+        const updatedUzer = await Users.findByIdAndUpdate(req.params.id, update, {new: true})
+        res.json(publicUser(updatedUzer))
     } catch (error) {
-        res.send(error).status(400)
+        res.status(400).json({ error: error.message })
     }
 })
 
