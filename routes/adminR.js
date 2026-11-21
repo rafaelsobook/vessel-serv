@@ -96,6 +96,8 @@ const wallet = require("../lib/wallet.js")
 const discord = require("../lib/discord.js")
 
 const ownerOk = owner => wallet.isOwnerId(String(owner ?? ""))
+// a player's Registered Player status as tcp, the admin page and the game see it
+const registrationView = user => ({ status: user?.registration?.status || "none", playerId: user?.registration?.playerId || null, requestedAt: user?.registration?.requestedAt || null, registeredAt: user?.registration?.registeredAt || null })
 const shortText = (value, max) => typeof value === "string" ? value.trim().slice(0, max) : ""
 
 // ── sessions ─────────────────────────────────────────────────────────────────
@@ -117,6 +119,7 @@ router.post("/sessions/verify", async (req, res) => {
             frozen: !!user.security?.frozen, frozenReason: user.security?.frozenReason ?? "",
             // serious anti-cheat flags kept on the account - tcp's payout record check fails on any
             badFlags: (user.security?.flags ?? []).filter(f => f?.severity === "bad").length,
+            registration: registrationView(user),
             wallet: wallet.walletView(user.wallet),
         })
     } catch (error) {
@@ -155,6 +158,33 @@ router.put("/economy/:name", async (req, res) => {
         const settings = cleanEconomy(req.body?.settings)
         await AdminWorld.findOneAndUpdate({ name: `economy-${req.params.name}` }, { name: `economy-${req.params.name}`, data: settings }, { upsert: true, new: true, setDefaultsOnInsert: true })
         res.json({ settings })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// ── limited tomes ────────────────────────────────────────────────────────────
+// how many copies of each Legendary / God tier skill book have been found in this world -
+// tcp (recources/tomeSupply.ts) keeps the count and decides; this only keeps it across restarts.
+// body { counts: { <skillName>: n } }
+const cleanCounts = counts => Object.fromEntries(Object.entries(counts && typeof counts === "object" ? counts : {})
+    .filter(([name, n]) => /^[a-z]{2,40}$/.test(name) && Number.isFinite(n))
+    .map(([name, n]) => [name, Math.max(0, Math.min(1000, Math.round(n)))]))
+router.get("/tomes/:name", async (req, res) => {
+    try {
+        if(!WORLD_NAME.test(req.params.name)) return res.status(400).json({ error: "bad name" })
+        const doc = await AdminWorld.findOne({ name: `tomes-${req.params.name}` }).lean()
+        res.json({ counts: cleanCounts(doc?.data?.counts) })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+router.put("/tomes/:name", async (req, res) => {
+    try {
+        if(!WORLD_NAME.test(req.params.name)) return res.status(400).json({ error: "bad name" })
+        const counts = cleanCounts(req.body?.counts)
+        await AdminWorld.findOneAndUpdate({ name: `tomes-${req.params.name}` }, { name: `tomes-${req.params.name}`, data: { counts } }, { upsert: true, new: true, setDefaultsOnInsert: true })
+        res.json({ counts })
     } catch (error) {
         res.status(500).json({ error: error.message })
     }
@@ -300,10 +330,55 @@ router.get("/users/:owner", async (req, res) => {
         if(!user) return res.status(404).json({ error: "no such account" })
         const withdrawals = await Withdrawal.find({ owner: req.params.owner }).sort({ createdAt: -1 }).limit(20).lean()
         res.json({
-            account: { _id: user._id, username: user.username, isGuest: !!user.isGuest, createdAt: user.createdAt, discord: discord.discordStatus(user.discord), security: user.security ?? {} },
+            account: { _id: user._id, username: user.username, isGuest: !!user.isGuest, createdAt: user.createdAt, discord: discord.discordStatus(user.discord), security: user.security ?? {}, registration: registrationView(user) },
             wallet: wallet.walletView(user.wallet),
             withdrawals,
         })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// ── registered players ───────────────────────────────────────────────────────
+// body { status: "requesting" | "registered" | "none", playerId } - tcp sends "requesting" for the player
+// (their VesselPay card) and "registered" with the ID it made when an admin grants it; "none" takes it back
+const PLAYER_ID = /^VP-[A-Z0-9]{4}-[A-Z0-9]{4}$/
+router.post("/users/:owner/registration", async (req, res) => {
+    try {
+        if(!ownerOk(req.params.owner)) return res.status(400).json({ error: "bad owner" })
+        const user = await Users.findById(req.params.owner, { username: 1, isGuest: 1, registration: 1 }).lean()
+        if(!user) return res.status(404).json({ error: "no such account" })
+        const status = String(req.body?.status ?? "")
+        let set
+        if(status === "requesting"){
+            // already registered, or already asked (keeps when they first asked): nothing to change
+            if(user.registration?.status === "registered" || user.registration?.status === "requesting") return res.json({ ok: true, username: user.username, registration: registrationView(user) })
+            if(user.isGuest) return res.status(400).json({ error: "Guest accounts can't register - save your hero with a username and password first." })
+            set = { "registration.status": "requesting", "registration.requestedAt": new Date() }
+        } else if(status === "registered"){
+            const playerId = String(req.body?.playerId ?? "")
+            if(!PLAYER_ID.test(playerId)) return res.status(400).json({ error: "bad player id" })
+            if(await Users.exists({ _id: { $ne: user._id }, "registration.playerId": playerId })) return res.status(409).json({ error: "player id taken" })
+            // registered once keeps its ID
+            const keep = user.registration?.status === "registered" && user.registration?.playerId
+            set = { "registration.status": "registered", "registration.playerId": keep || playerId, "registration.registeredAt": keep ? user.registration.registeredAt : new Date() }
+        } else if(status === "none"){
+            set = { "registration.status": "none", "registration.playerId": null, "registration.requestedAt": null, "registration.registeredAt": null }
+        } else return res.status(400).json({ error: "bad status" })
+        const updated = await Users.findByIdAndUpdate(user._id, { $set: set }, { new: true, projection: { username: 1, registration: 1 } }).lean()
+        res.json({ ok: true, username: updated.username, registration: registrationView(updated) })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// ?status=requesting (default) - who's waiting, oldest first; tcp's Players tab lists them, online or not
+router.get("/registrations", async (req, res) => {
+    try {
+        const status = ["requesting", "registered"].includes(req.query.status) ? req.query.status : "requesting"
+        const users = await Users.find({ "registration.status": status }, { username: 1, registration: 1 })
+            .sort(status === "requesting" ? { "registration.requestedAt": 1 } : { "registration.registeredAt": -1 }).limit(200).lean()
+        res.json({ players: users.map(u => ({ owner: String(u._id), username: u.username, ...registrationView(u) })) })
     } catch (error) {
         res.status(500).json({ error: error.message })
     }

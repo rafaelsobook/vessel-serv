@@ -87,6 +87,8 @@ router.get("/me", userAuth, async (req, res) => {
             currency: CURRENCY, minWithdrawCents: MIN_WITHDRAW_CENTS,
             discord: { oauth: discord.oauthReady(), invite: discord.INVITE_URL },
             frozenReason: user.security?.frozen ? user.security.frozenReason || "" : "",
+            // Registered Player (asked for through tcp, granted on its admin page)
+            registration: { status: user.registration?.status || "none", playerId: user.registration?.playerId || null },
             requests: requests.map(requestView),
         })
     } catch (error) {
@@ -185,6 +187,24 @@ h1{margin:0 0 10px;font-size:22px;color:${ok ? "#46e09a" : "#ff8a7a"}}p{margin:0
         page("Discord linked", `Signed in as ${linked.username} - you're a member.`, true)
     } catch (error) {
         page("Not linked", error?.message ?? "Something went wrong.", false)
+    }
+})
+
+// REGISTERED PLAYER - the VesselPay card's "Send request" (works in any place; tcp is told too when the
+// player is in the world). An admin grants it on tcp's Players tab, which gives the player ID
+router.post("/registration", userAuth, discordLimit, async (req, res) => {
+    try {
+        const user = await Users.findById(req.userId, { isGuest: 1, security: 1, registration: 1 }).lean()
+        if(!user) return res.json({ ok: false, error: "No account." })
+        if(user.security?.banned) return res.json({ ok: false, error: "This account is banned." })
+        if(user.isGuest) return res.json({ ok: false, error: "Guest accounts can't register - save your hero with a username and password first." })
+        const reg = user.registration ?? {}
+        if(reg.status === "registered" || reg.status === "requesting") return res.json({ ok: true, registration: { status: reg.status, playerId: reg.playerId || null } })
+        await Users.updateOne({ _id: req.userId }, { $set: { "registration.status": "requesting", "registration.requestedAt": new Date() } })
+        res.json({ ok: true, registration: { status: "requesting", playerId: null } })
+    } catch (error) {
+        console.error("[payouts/registration]", error?.message ?? error)
+        res.json({ ok: false, error: "Couldn't send it - try again in a moment." })
     }
 })
 
