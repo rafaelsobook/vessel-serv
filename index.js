@@ -23,6 +23,8 @@ process.on("uncaughtException", (error) => {
 // says nothing about what it runs on
 app.disable("x-powered-by")
 app.use(cors())
+// Stripe signs the EXACT bytes of its webhook - this one path gets a raw body, before the JSON parser sees it
+app.use("/shop/webhook", express.raw({ type: "*/*", limit: "1mb" }))
 app.use(express.json({limit: '3mb'}))
 app.use(express.urlencoded({extended: false}))
 
@@ -37,6 +39,10 @@ app.use("/worldmessage", require('./routes/worldMessageR'));
 // the tcp server's master control: kept placements + characters that aren't online
 app.use("/admin", require('./routes/adminR'));
 // VesselPay for players: the wallet, withdrawals, Discord linking
-app.use("/payouts", require('./routes/payoutR'));
+app.use("/payouts", require("./routes/payoutR"));
+// the Vessel Market: skill tomes for VesselPay or a card (Stripe)
+const shopRoutes = require("./routes/shopR")
+app.use("/shop", shopRoutes)
+shopRoutes.startSweeper()
 
 app.listen(PORT, () => console.log(`Running ... ${PORT}`))

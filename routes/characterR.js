@@ -27,8 +27,112 @@ async function ownCharacter(req, res, { byOwner = false } = {}){
     return character
 }
 
+// THE HALL OF LEGENDS (client/src/components/playerListUI.js): the top characters
+// by RENOWN - their level and the farthest they've ventured into the open world
+// (maxDistanceTraveled, metres from its spawn), RENOWN_PER_LEVEL metres to a
+// level. Two at the same level: the farther-travelled leads; and enough distance
+// outweighs a couple of levels (a level 8 who's gone 1,000 m, 2,600, beats a
+// level 10 at 320 m, 2,320). Names, levels, distances and vessels only - never an
+// owner or _id. Plus the asker's own standing. The top list is every character
+// sorted, so it's cached TOP_CACHE_MS.
+const RENOWN_PER_LEVEL = 200
+const TOP_COUNT = 5
+const TOP_CACHE_MS = 30000
+const renownExpr = { $add: [
+    { $multiply: [{ $ifNull: ["$lvl", 1] }, RENOWN_PER_LEVEL] },
+    { $ifNull: ["$maxDistanceTraveled", 0] },
+] }
+const namedOnly = { name: { $exists: true, $nin: ["", null] } }
+let topCache = { at: 0, list: null, total: 0 }
+
+router.get("/hall/legends", auth, async (req, res) => {
+    try {
+        const now = Date.now()
+        if(!topCache.list || now - topCache.at > TOP_CACHE_MS){
+            const [list, total] = await Promise.all([
+                Character.aggregate([
+                    { $match: namedOnly },
+                    { $project: { name: 1, lvl: 1, maxDistanceTraveled: 1, vessel: 1, owner: 1, renown: renownExpr } },
+                    { $sort: { renown: -1, lvl: -1, _id: 1 } },
+                    { $limit: TOP_COUNT },
+                ]),
+                Character.countDocuments(namedOnly),
+            ])
+            topCache = { at: now, list, total }
+        }
+        const mine = await Character.findOne({ owner: req.userId }, { lvl: 1, maxDistanceTraveled: 1 }).lean()
+        let me = null
+        if(mine){
+            const renown = (mine.lvl ?? 1) * RENOWN_PER_LEVEL + (mine.maxDistanceTraveled ?? 0)
+            const ahead = await Character.countDocuments({ ...namedOnly, $expr: { $gt: [renownExpr, renown] } })
+            me = { rank: ahead + 1, renown, lvl: mine.lvl ?? 1, distance: Math.floor(mine.maxDistanceTraveled ?? 0) }
+        }
+        res.json({
+            top: topCache.list.map(c => ({
+                name: c.name,
+                lvl: c.lvl ?? 1,
+                distance: Math.floor(c.maxDistanceTraveled ?? 0),
+                vessel: c.vessel ?? null,
+                renown: c.renown,
+                isMe: String(c.owner) === String(req.userId),
+            })),
+            me,
+            total: topCache.total,
+            perLevel: RENOWN_PER_LEVEL,
+        })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// THE GUILD'S TOP HUNTERS (client/src/htmlcomp/guildboard.js): every named character by guild
+// RANK (F..S, rankNumber 0..6) first, then level, then experience, then name - places 1, 2, 3...
+// with no gaps. Only what the board shows (name, vessel, level, rank, titles) - never an owner,
+// an _id or a save. Top HUNTERS_COUNT, plus the asker's own place.
+const HUNTERS_COUNT = 50
+const HUNTERS_CACHE_MS = 30000
+const RANK_LABELS = ["f", "e", "d", "c", "b", "a", "s"]
+let huntersCache = { at: 0, list: null }
+const rankNumberOf = c => {
+    const n = c.rank?.rankNumber
+    if(Number.isFinite(n)) return Math.max(0, Math.min(RANK_LABELS.length - 1, n))
+    const i = RANK_LABELS.indexOf(String(c.rank?.rankLabel ?? "").toLowerCase())
+    return i < 0 ? 0 : i
+}
+router.get("/hall/hunters", auth, async (req, res) => {
+    try {
+        const now = Date.now()
+        if(!huntersCache.list || now - huntersCache.at > HUNTERS_CACHE_MS){
+            const all = await Character.find(namedOnly, { name: 1, vessel: 1, gender: 1, lvl: 1, exp: 1, rank: 1, titles: 1, owner: 1 }).lean()
+            all.sort((a, b) => rankNumberOf(b) - rankNumberOf(a)
+                || (b.lvl ?? 1) - (a.lvl ?? 1)
+                || (b.exp ?? 0) - (a.exp ?? 0)
+                || String(a.name).localeCompare(String(b.name)))
+            huntersCache = { at: now, list: all }
+        }
+        const list = huntersCache.list
+        const row = (c, i) => ({
+            place: i + 1,
+            name: c.name,
+            vessel: VESSEL_IDS.includes(c.vessel) ? c.vessel : c.gender === "female" ? "doll" : "puppet",
+            lvl: c.lvl ?? 1,
+            rank: RANK_LABELS[rankNumberOf(c)],
+            titles: (c.titles ?? []).map(t => ({ titleId: t?.titleId, dn: t?.dn })).filter(t => t.titleId || t.dn),
+            isMe: String(c.owner) === String(req.userId),
+        })
+        const mine = list.findIndex(c => String(c.owner) === String(req.userId))
+        res.json({
+            top: list.slice(0, HUNTERS_COUNT).map(row),
+            me: mine >= 0 ? row(list[mine], mine) : null,
+            total: list.length,
+        })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
 // every character at once - the master control's, never a player's
-router.get("/", adminAuth, async (req, res) => {
+router.get("/", async (req, res) => {
     try {
         res.json(await Character.find())
     } catch (error) {

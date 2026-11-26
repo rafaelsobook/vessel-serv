@@ -170,11 +170,14 @@ router.put("/economy/:name", async (req, res) => {
 const cleanCounts = counts => Object.fromEntries(Object.entries(counts && typeof counts === "object" ? counts : {})
     .filter(([name, n]) => /^[a-z]{2,40}$/.test(name) && Number.isFinite(n))
     .map(([name, n]) => [name, Math.max(0, Math.min(1000, Math.round(n)))]))
+// Market orders whose copy tcp already took - so a retry after a restart can't take a second one
+// (routes/shopR.js asks tcp to sell a copy only after it has the money)
+const cleanShopOrders = list => (Array.isArray(list) ? list : []).filter(id => typeof id === "string" && /^[a-f0-9]{24}$/i.test(id)).slice(-2000)
 router.get("/tomes/:name", async (req, res) => {
     try {
         if(!WORLD_NAME.test(req.params.name)) return res.status(400).json({ error: "bad name" })
         const doc = await AdminWorld.findOne({ name: `tomes-${req.params.name}` }).lean()
-        res.json({ counts: cleanCounts(doc?.data?.counts) })
+        res.json({ counts: cleanCounts(doc?.data?.counts), shopOrders: cleanShopOrders(doc?.data?.shopOrders) })
     } catch (error) {
         res.status(500).json({ error: error.message })
     }
@@ -183,8 +186,28 @@ router.put("/tomes/:name", async (req, res) => {
     try {
         if(!WORLD_NAME.test(req.params.name)) return res.status(400).json({ error: "bad name" })
         const counts = cleanCounts(req.body?.counts)
-        await AdminWorld.findOneAndUpdate({ name: `tomes-${req.params.name}` }, { name: `tomes-${req.params.name}`, data: { counts } }, { upsert: true, new: true, setDefaultsOnInsert: true })
-        res.json({ counts })
+        const shopOrders = cleanShopOrders(req.body?.shopOrders)
+        await AdminWorld.findOneAndUpdate({ name: `tomes-${req.params.name}` }, { name: `tomes-${req.params.name}`, data: { counts, shopOrders } }, { upsert: true, new: true, setDefaultsOnInsert: true })
+        res.json({ counts, shopOrders })
+    } catch (error) {
+        res.status(500).json({ error: error.message })
+    }
+})
+
+// ── the Vessel Market's orders (routes/shopR.js) ──────────────────────────────
+// the latest orders and what they've earned, for the master control. ?status= narrows it, ?owner= is one account.
+router.get("/shop/orders", async (req, res) => {
+    try {
+        const Order = require("../models/shopOrderM.js")
+        const filter = {}
+        if(typeof req.query.status === "string" && /^[a-z]{3,12}$/.test(req.query.status)) filter.status = req.query.status
+        if(typeof req.query.owner === "string" && wallet.isOwnerId(req.query.owner)) filter.owner = req.query.owner
+        const orders = await Order.find(filter).sort({ createdAt: -1 }).limit(200).lean()
+        const totals = await Order.aggregate([
+            { $match: { status: { $in: ["paid", "delivered"] } } },
+            { $group: { _id: "$method", cents: { $sum: "$amountCents" }, orders: { $sum: 1 } } },
+        ])
+        res.json({ totals: Object.fromEntries(totals.map(t => [t._id, { cents: t.cents, orders: t.orders }])), orders })
     } catch (error) {
         res.status(500).json({ error: error.message })
     }
