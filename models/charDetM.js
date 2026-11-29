@@ -179,6 +179,16 @@ const charSchema = new Schema({
     // claimed: [chest index] } for the server day `day` - a new day starts them over.
     // Written by the client with its saves, like the rest of its progress
     dailyMissions: { type: Object, default: {} },
+    // THE RECALL (routes/characterR.js PATCH /died/:id, client charactersystem/recall.js): a
+    // character who dies is pulled back by the guild's crystal - MAX_RECALLS times, then the next
+    // death deletes them. Server-only, like the wallet: a save never writes recalls or lastDeathId
+    //   recalls      deaths this character has been brought back from
+    //   lastDeathId  the client's id for the last death answered - asked again, same answer, no second count
+    //   waking       just recalled, not yet spoken to Vanessa at the bedside (client vigil/) - the
+    //                client clears it with an ordinary save
+    recalls: { type: Number, default: 0 },
+    lastDeathId: { type: String },
+    waking: { type: Boolean, default: false },
     // LEGACY - the old play-money VesselPay wallet the client used to write itself.
     // The real-money wallet lives on the account now (userM.js `wallet`), credited by
     // the server alone; this one is kept only so old documents still load. Never

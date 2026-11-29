@@ -15,7 +15,9 @@ const { forfeit } = require("../lib/wallet.js")
 // token's own (ownCharacter) - before, any logged-in player could rewrite, read
 // or delete anyone's. And a save never writes what only the server may change
 // (SERVER_FIELDS): the VesselPay wallet is real money now, credited by tcp alone.
-const SERVER_FIELDS = ["_id", "owner", "wallet", "daily", "__v", "createdAt", "updatedAt"]
+// recalls / lastDeathId: how many deaths the guild's crystal has pulled this character back
+// from (PATCH /died/:id) - a save that could write it could reset the count
+const SERVER_FIELDS = ["_id", "owner", "wallet", "daily", "recalls", "lastDeathId", "__v", "createdAt", "updatedAt"]
 
 // the character this request may touch (by its _id, or by its owner's id), or null
 // once the answer has gone out
@@ -481,6 +483,94 @@ router.patch("/claim-title/:id", auth, async (req, res) => {
         res.json(error).status(400)
     }
 })
+// ── DEATH AND THE RECALL (client charactersystem/recall.js) ─────────────────────
+// A character who dies is pulled back by the guild's Aptitude Crystal (the Recall) and wakes in
+// their own room in the guild hall, Vanessa asleep in a chair beside the bed (client vigil/).
+// Each Recall costs everything loose: every coin in the bag (bronze, silver, gold - the
+// "currency" items) and the VesselPay balance (lib/wallet.js forfeit; tcp wipes it too, on
+// "will-die"). Gear, skills, levels and quests stay. MAX_RECALLS of them, then the next death
+// deletes the character - the old permadeath.
+//   body { deathId }  the client's id for this death - a retry of a death already answered
+//                     (its answer lost on the way) gets the same answer, never a second count
+// Answers { recalled: true, recalls, left, forfeited, coinsLost } or { deleted: true, ... }
+const MAX_RECALLS = 5
+// where you wake: your own room up the guild hall's stairs (client constants/places/guildHall.js
+// STARTING_ROOM), beside the bed on its loft (floor y 3.5)
+const RECALL_PLACE = { placeId: 10, name: "Simple Room", areaType: "room" }
+const RECALL_SPOT = { x: -3, y: 4.6, z: 3.3 }
+// what's left in you when you wake - Vanessa spent all her healing on it
+const RECALL_HP = 0.4
+const RECALL_MP = 0.2
+const RECALL_SP = 0.3
+const recallAnswer = (recalls, extra = {}) => ({ recalled: true, recalls, left: Math.max(0, MAX_RECALLS - recalls), max: MAX_RECALLS, ...extra })
+router.patch("/died/:id", auth, async (req, res) => {
+    try {
+        const character = await ownCharacter(req, res)
+        if(!character) return
+        const deathId = typeof req.body?.deathId === "string" ? req.body.deathId.slice(0, 64) : ""
+        const used = character.recalls ?? 0
+        // asked again about a death already answered
+        if(deathId && character.lastDeathId === deathId) return res.json(recallAnswer(used, { repeat: true }))
+
+        let forfeited = 0
+        const wipeWallet = async () => {
+            try { forfeited = (await forfeit(String(character.owner), "died")).forfeited ?? 0 }
+            catch(err){ console.warn("[characters] wallet forfeit failed", err?.message) }
+        }
+
+        // the crystal has nothing left to pull: gone, as it always was before the Recall
+        if(used >= MAX_RECALLS){
+            await Character.findByIdAndDelete(character._id)
+            await wipeWallet()
+            return res.json({ deleted: true, _id: character._id, recalls: used, max: MAX_RECALLS, forfeited })
+        }
+
+        // the purse stays where they fell
+        const items = Array.isArray(character.items) ? character.items : []
+        const coinsLost = {}
+        items.forEach(item => {
+            if(item?.itemCateg !== "currency") return
+            coinsLost[item.name] = (coinsLost[item.name] ?? 0) + (Number(item.qnty) || 0)
+        })
+        const kept = items.filter(item => item?.itemCateg !== "currency")
+        const share = (max, part) => Math.max(1, Math.round((Number(max) || 1) * part))
+        // only if no other answer for this character landed meanwhile (two tabs, a retry):
+        // the condition and the write are one operation, so a death is counted once
+        const saved = await Character.findOneAndUpdate(
+            { _id: character._id, lastDeathId: character.lastDeathId ?? null },
+            {
+                $inc: { recalls: 1 },
+                $set: {
+                    lastDeathId: deathId || `death_${Date.now()}`,
+                    waking: true,
+                    items: kept,
+                    hp: share(character.maxHp, RECALL_HP),
+                    mp: share(character.maxMp, RECALL_MP),
+                    sp: share(character.maxSp, RECALL_SP),
+                    status: [],
+                    mode: "idle",
+                    currentPlace: RECALL_PLACE,
+                    x: RECALL_SPOT.x, y: RECALL_SPOT.y, z: RECALL_SPOT.z,
+                    // fed and rested by the guild while they slept
+                    "survival.hunger": Math.max(50, character.survival?.hunger ?? 0),
+                    "survival.sleep": 100,
+                    "survival.bodytemp": 35,
+                },
+            },
+            { new: true },
+        )
+        if(!saved){
+            const now = await Character.findById(character._id)
+            if(!now) return res.json({ deleted: true, _id: character._id })
+            return res.json(recallAnswer(now.recalls ?? 0, { repeat: true }))
+        }
+        await wipeWallet()
+        res.json(recallAnswer(saved.recalls, { forfeited, coinsLost }))
+    } catch (error) {
+        res.json({ error: String(error?.message ?? error) })
+    }
+})
+
 // update haveBot to false after bot destroyed !
 // my own character only (it had no check at all - anyone could delete anyone's), and
 // it answers with nothing but the outcome (it used to send back EVERY character)
