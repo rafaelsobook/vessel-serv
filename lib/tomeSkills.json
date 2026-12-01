@@ -163,5 +163,10 @@
   "name": "sanctum",
   "dn": "Sanctum of Ruin",
   "rank": 3
+ },
+ {
+  "name": "excalibur",
+  "dn": "Excalibur",
+  "rank": 3
  }
 ]
