@@ -35,6 +35,8 @@ app.use("/users", require('./routes/userR'))
 app.use("/characters", require('./routes/characterR'));
 app.use("/quests", require('./routes/questR'));
 app.use("/gates", require('./routes/gateR'));
+// clans: founded at the guild by a character who holds a title (client/src/clans/)
+app.use("/clans", require("./routes/clanR"));
 app.use("/worldmessage", require('./routes/worldMessageR'));
 // the tcp server's master control: kept placements + characters that aren't online
 app.use("/admin", require('./routes/adminR'));

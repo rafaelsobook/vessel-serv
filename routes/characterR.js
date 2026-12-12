@@ -10,6 +10,8 @@ const VESSEL_IDS = ["puppet", "doll", "skeleton", "treebody"]
 
 const { userAuth: auth, adminAuth } = require("../lib/guard.js")
 const { forfeit } = require("../lib/wallet.js")
+// a character gone for good leaves its clan (lib/clans.js) - a leader's lead passes on
+const { dropCharacter: leaveClan } = require("../lib/clans.js")
 
 // SECURITY (2026-11-18): every route that names a character checks it's the
 // token's own (ownCharacter) - before, any logged-in player could rewrite, read
@@ -522,6 +524,7 @@ router.patch("/died/:id", auth, async (req, res) => {
         if(used >= MAX_RECALLS){
             await Character.findByIdAndDelete(character._id)
             await wipeWallet()
+            await leaveClan(character._id).catch(err => console.warn("[characters] clan leave failed", err?.message))
             return res.json({ deleted: true, _id: character._id, recalls: used, max: MAX_RECALLS, forfeited })
         }
 
@@ -579,6 +582,7 @@ router.delete("/delete/:id", auth, async (req,res) => {
         const theChar = await ownCharacter(req, res)
         if(!theChar) return
         await Character.findByIdAndDelete(req.params.id)
+        await leaveClan(req.params.id).catch(err => console.warn("[characters] clan leave failed", err?.message))
         // permadeath: the VesselPay balance goes with the character (tcp wipes it too, on "will-die")
         let forfeited = 0
         try { forfeited = (await forfeit(String(theChar.owner), "died")).forfeited ?? 0 } catch(err){ console.warn("[characters] wallet forfeit failed", err?.message) }
